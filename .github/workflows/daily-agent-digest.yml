@@ -10,11 +10,18 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: agentforge-weekly-digest-main
+  cancel-in-progress: false
+
 jobs:
   daily-digest:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
 
       - uses: actions/setup-python@v5
         with:
@@ -36,16 +43,46 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python agents/daily-digest/main.py
 
-      # 把本次产生的全部变更（data/、代码、文档）自动提交回仓库，
-      # 作为下次去重的历史依据，并保证仓库始终与最新运行结果同步
-      - name: Commit changes
+      # 归档独立重试，不重新生成或发送邮件。
+      - name: Publish digest archive
+        id: publish
         run: |
           git config user.name "agentforge-bot"
           git config user.email "agentforge-bot@users.noreply.github.com"
-          git add -A
+          git add -- data/daily-digest/
           if git diff --cached --quiet; then
-            echo "No changes to commit"
-          else
-            git commit -m "chore: update daily digest data and files"
-            git push
+            echo "No digest archive changes"
+            exit 0
           fi
+          backup="$RUNNER_TEMP/digest-archive"
+          mkdir -p "$backup"
+          while IFS= read -r -d '' file; do
+            cp --parents -- "$file" "$backup"
+          done < <(git diff --cached --name-only --diff-filter=AM -z)
+          git commit -m "chore: update weekly digest archive"
+          for attempt in 1 2 3; do
+            if git fetch origin refs/heads/main:refs/remotes/origin/main; then
+              if ! git rebase origin/main; then
+                git rebase --abort
+                echo "::error::Digest archive conflict; original files are available as a workflow artifact."
+                exit 1
+              fi
+              if git push origin HEAD:refs/heads/main; then
+                exit 0
+              fi
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              sleep "$((attempt * 2))"
+            fi
+          done
+          echo "::error::Could not push digest archive after three attempts."
+          exit 1
+
+      - name: Preserve unpublished digest archive
+        if: failure() && steps.publish.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: unpublished-digest-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/digest-archive/
+          if-no-files-found: ignore
+          retention-days: 14
